@@ -49,7 +49,7 @@
 ## 验收（已跑）
 
 ```bash
-cd /home/tsien/pi-stack/pi-tsien-extension
+cd /home/user/pi-stack/pi-tsien-extension
 env -u PI_SUBAGENT_WORKBENCH_CHILD npx tsc --noEmit   # 仅剩前序 4 个无关错误（capability/context-slim）
 env -u PI_SUBAGENT_WORKBENCH_CHILD -u PI_TRACE_CONTEXT -u PI_SESSION_ID \
   npx vitest run --config vitest.integrated.config.ts test/integrated/workbench/

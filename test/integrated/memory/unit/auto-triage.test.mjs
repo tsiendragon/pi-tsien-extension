@@ -87,10 +87,12 @@ test("agent-only auto acceptance leaves an event and skips claim conflicts", asy
 
   const candidate = await service.remember("the release branch uses yarn", { profileId: "profile", scope, explicit: false, explicitGlobal: false, authority: "verified_tool", sourceVerified: true, sourceType: "tool_result", sourceUri: "tool:shell" });
   assert.equal(candidate.memory.status, "candidate");
+  assert.ok(candidate.memory.confidence >= 0.7, "verified evidence must clear the default auto-triage threshold");
   const inspected = await service.inspectCandidate(candidate.memory.id, { profileId: "profile", scopes: [scope] });
   assert.equal(inspected.authority, "verified_tool");
   assert.equal(inspected.verified, true);
   assert.equal(inspected.unresolvedConflicts, 0);
+  assert.equal(triageCandidate({ status: inspected.memory.status, scopeType: inspected.memory.scope.type, confidence: inspected.memory.confidence, authority: inspected.authority, verified: inspected.verified, unresolvedConflicts: inspected.unresolvedConflicts }, { enabled: true, minConfidence: 0.7, allowGlobal: false }).decision, "auto_accept");
 
   const accepted = await service.autoAccept(candidate.memory.id, { profileId: "profile", scopes: [scope], reasonCode: "evidence_backed" });
   assert.equal(accepted.status, "active");
@@ -99,3 +101,28 @@ test("agent-only auto acceptance leaves an event and skips claim conflicts", asy
   const restored = await service.undo(accepted.undoReceiptId);
   assert.equal(restored.status, "candidate");
 });
+
+test("automatic acceptance never supersedes an active conflicting memory", async () => {
+  const repository = new InMemoryMemoryRepository();
+  await repository.initialize("profile");
+  await repository.ensureSession({ sessionId: "s", piSessionId: "s", repositoryId: "r", startedAt: Date.now() });
+  const service = new MemoryService(repository, new InMemorySearchBackend(repository), new DefaultSecretFilter(), new DefaultScopeResolver(), new RuleCaptureStrategy());
+  const scope = { type: "repository", key: "repository:r", repositoryId: "r" };
+  const active = await service.remember("use pnpm", { profileId: "profile", scope, explicit: true, explicitGlobal: false });
+  const candidate = await service.remember("use yarn", { profileId: "profile", scope, explicit: false, explicitGlobal: false });
+  assert.equal(candidate.memory.status, "candidate");
+  await assert.rejects(
+    () => service.autoAccept(candidate.memory.id, { profileId: "profile", scopes: [scope], reasonCode: "evidence_backed" }),
+    /Confirmation is required|Automatic acceptance stopped/,
+  );
+  assert.equal((await repository.getById(active.memory.id)).status, "active");
+  assert.equal((await repository.getById(candidate.memory.id)).status, "candidate");
+});
+
+test("Chinese credential assignments are rejected before remote review", () => {
+  const filter = new DefaultSecretFilter();
+  assert.equal(filter.inspect("密码：12345678").action, "reject");
+  assert.equal(filter.inspect("访问密钥 = abcdef123456").action, "reject");
+  assert.equal(filter.inspect("构建使用 pnpm").action, "allow");
+});
+

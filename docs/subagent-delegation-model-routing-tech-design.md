@@ -1,7 +1,7 @@
 # 主模型＋子模型分工与模型路由 技术设计
 
 - 状态：设计稿，未实施。日期：2026-10-23。源码基线：pi-tsien-extension `f050471`。
-- 上游调研：`/home/tsien/files/reports/pi-agent-delegation-20261023-1959/方案.md`（公开实践、源码证据、独立审阅记录）。
+- 上游调研：`/home/user/files/reports/pi-agent-delegation-20261023-1959/方案.md`（公开实践、源码证据、独立审阅记录）。
 - 范围：`pi-tsien-subagent-workbench` 的模型选择、候选切换、执行约束、结果契约与恢复；Dashboard 提供模型档位设置页，并展示运行情况，但不负责权限控制。不改 Pi 宿主。
 - 已确认决策（2026-10-23，用户）：① 一档模型全部不可用时，轻量档最多等待 2 分钟后升到普通档；普通档只等待，不升到强档。② 所有已登记服务商均可处理证件图片和个人信息，不做按数据级别筛选模型。③ 候选模型与顺序由用户设定，并在 Dashboard 中为每个模型设置档位（第 10.1 节）。④ 共四档：轻量（light，便宜档）/ 普通（medium）/ 强（heavy）/ 超强（ultra）。超强档只在主模型明确选择时使用，任何自动升档都不会升到强档或超强档。⑤ 轻量档顺序已确认（第 5.3 节）。⑥ 子任务超时要足够长，可以超过 24 小时，以支持训练等长期任务（第 8.1 节）。
 
@@ -131,10 +131,10 @@
 
 | 档位 | 候选顺序（初始值） | 说明 |
 |---|---|---|
-| light 轻量（便宜） | `azure-okx/gpt-6-luna` → `openai-codex/gpt-6-luna` → `llm-gateway/gpt-6-luna` → `dashscope/qwen3.8-flash` → `dashscope/deepseek-v4.1-flash-1017` → `llm-gateway/glm-5.3-flash` → `azure-okx-claude/claude-haiku-5-5` | 字段提取、日志初筛、格式转换、只读定位 |
-| medium 普通 | `azure-okx-claude/claude-sonnet-5-5` → `llm-gateway/claude-sonnet-5-5` → `llm-gateway/glm-5.3` | 同一模型经不同服务商使用时，额度分开计算，可作同质量备份 |
-| heavy 强 | `azure-okx/gpt-6.1-sol` → `openai-codex/gpt-6.1-sol` → `llm-gateway/gpt-6.1-sol` → `azure-okx-claude/claude-opus-5-5` → `llm-gateway/claude-opus-5-5` → `dashscope/kimi-k3` → `llm-gateway/kimi-k3` | 只在配置或主模型明确要求时使用 |
-| ultra 超强 | `azure-okx/gpt-6-astra` → `llm-gateway/gpt-6-astra` | 只在主模型明确选择时使用；全部不可用时直接失败 |
+| light 轻量（便宜） | `azure-main/gpt-6-luna` → `openai-codex/gpt-6-luna` → `custom-gateway/gpt-6-luna` → `dashscope/qwen3.8-flash` → `dashscope/deepseek-v4.1-flash-1017` → `custom-gateway/glm-5.3-flash` → `azure-claude/claude-haiku-5-5` | 字段提取、日志初筛、格式转换、只读定位 |
+| medium 普通 | `azure-claude/claude-sonnet-5-5` → `custom-gateway/claude-sonnet-5-5` → `custom-gateway/glm-5.3` | 同一模型经不同服务商使用时，额度分开计算，可作同质量备份 |
+| heavy 强 | `azure-main/gpt-6.1-sol` → `openai-codex/gpt-6.1-sol` → `custom-gateway/gpt-6.1-sol` → `azure-claude/claude-opus-5-5` → `custom-gateway/claude-opus-5-5` → `dashscope/kimi-k3` → `custom-gateway/kimi-k3` | 只在配置或主模型明确要求时使用 |
+| ultra 超强 | `azure-main/gpt-6-astra` → `custom-gateway/gpt-6-astra` | 只在主模型明确选择时使用；全部不可用时直接失败 |
 | 不用（未分档） | 其余已登记模型，如 qwen3-coder-plus、kimi-k2.7-code、deepseek-v4-flash、deepseek-v4-pro、qwen3.8-max、gpt-4o、gpt-5、`local-gpu/deepseek_v41_flash` | 用户在设置页分档前，子任务不会使用 |
 
 按用户确认，所有已登记服务商都可以处理证件图片和个人信息，因此路由器不按数据级别筛选候选。今后若需要限制，应作为单独需求增加，不在第一期预留。
@@ -264,7 +264,7 @@ select(tier, task):
 **等待外部任务模式**（新增）：
 
 1. 主模型通过受控入口提交训练，拿到任务编号（正式提交仍由主模型负责）；然后派子任务负责监控和分析。子任务也可以接管已在运行的外部任务。
-2. 子模型调用新工具 `wait_external`，参数为状态检查器名称、外部任务编号和等待上限。状态检查器是预先登记的固定程序，例如 TaskGrid 状态查询，不接受任意命令。
+2. 子模型调用新工具 `wait_external`，参数为状态检查器名称、外部任务编号和等待上限。状态检查器是预先登记的固定程序，例如 集群平台 状态查询，不接受任意命令。
 3. 工作台把等待记录写到磁盘（`~/.pi/agent/subagent-workbench/waits/<id>.json`），结束当前这轮对话。子进程退出后不再占用内存，也不再花 token。长期任务子进程改用 `--session-dir` 将对话落盘，不再使用 `--no-session`。
 4. 由程序按间隔检查状态，全程不调用模型。外部任务结束、失败或等待超时后，重新打开落盘的对话（`pi --mode rpc --session <file>`），由模型路由器重新选择当前可用模型，并发送“外部任务已结束，状态和日志位置如下，请继续”，让子模型分析结果。
 5. 运行中的间隔检查只更新状态和指标摘要，在 Dashboard 和 `/subagent-models`（或子任务列表）中可见；只有异常或结束时才通知主模型。
@@ -332,19 +332,19 @@ Dashboard 子任务面板（第四期）：显示实际模型、切换记录、�
 
 | 文件（绝对路径） | 改动 |
 |---|---|
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/model-router.ts` | 新增：配置解析与校验、候选选择、错误分类、健康状态 |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/runner-stage.ts` | `selectExecution` 返回档位与候选；删除硬编码默认模型 |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/providers/pi-rpc-process-provider.ts` | 关闭子进程自带重试；上报结构化错误；支持会话内 `set_model` 续跑；执行前权限检查；环境变量白名单 |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/workbench-controller.ts` | 尝试循环与切换；工作流传角色；业务状态门禁 |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/resource-governor.ts` | 按候选的并发计数 |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/external-wait.ts`（新增） | 等待记录落盘、状态检查器登记、租约、唤醒与重启恢复；子进程工具 `wait_external` |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/index.ts` | 参数 `tier/allowFallback`；`/subagent-models` 命令 |
-| `/home/tsien/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/README.md` | 配置说明 |
-| `/home/tsien/repos/pi-tsien-extension/test/integrated/workbench/` | 第 12 节测试 |
-| `/home/tsien/repos/pi-dashboard/backend/routes/subagent-models.ts`（新增）、`/home/tsien/repos/pi-dashboard/backend/routes/index.ts` | 配置读写接口、校验、冲突检测、备份与原子写入 |
-| `/home/tsien/repos/pi-dashboard/frontend/src/pages/SettingsPage.tsx` | 新标签页入口；页面组件放在 `/home/tsien/repos/pi-dashboard/frontend/src/features/subagent-models/`（新增） |
-| `/home/tsien/repos/pi-dashboard/guide/config.md`、`/home/tsien/repos/pi-dashboard/guide/extensions.md`、`/home/tsien/repos/pi-dashboard/guide/dashboard.md` | 新配置文件、环境变量和设置页说明（按 Dashboard 仓库规则，在同一次提交中更新） |
-| `tools-ai-dev` 中 `delegate-work` 技能源文件 | 模型表改为“选档位”，删除“省略即继承”的错误说法；改源后走同步安装 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/model-router.ts` | 新增：配置解析与校验、候选选择、错误分类、健康状态 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/runner-stage.ts` | `selectExecution` 返回档位与候选；删除硬编码默认模型 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/providers/pi-rpc-process-provider.ts` | 关闭子进程自带重试；上报结构化错误；支持会话内 `set_model` 续跑；执行前权限检查；环境变量白名单 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/workbench-controller.ts` | 尝试循环与切换；工作流传角色；业务状态门禁 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/resource-governor.ts` | 按候选的并发计数 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/external-wait.ts`（新增） | 等待记录落盘、状态检查器登记、租约、唤醒与重启恢复；子进程工具 `wait_external` |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/src/index.ts` | 参数 `tier/allowFallback`；`/subagent-models` 命令 |
+| `/home/user/repos/pi-tsien-extension/packages/pi-tsien-subagent-workbench/README.md` | 配置说明 |
+| `/home/user/repos/pi-tsien-extension/test/integrated/workbench/` | 第 12 节测试 |
+| `/home/user/repos/pi-dashboard/backend/routes/subagent-models.ts`（新增）、`/home/user/repos/pi-dashboard/backend/routes/index.ts` | 配置读写接口、校验、冲突检测、备份与原子写入 |
+| `/home/user/repos/pi-dashboard/frontend/src/pages/SettingsPage.tsx` | 新标签页入口；页面组件放在 `/home/user/repos/pi-dashboard/frontend/src/features/subagent-models/`（新增） |
+| `/home/user/repos/pi-dashboard/guide/config.md`、`/home/user/repos/pi-dashboard/guide/extensions.md`、`/home/user/repos/pi-dashboard/guide/dashboard.md` | 新配置文件、环境变量和设置页说明（按 Dashboard 仓库规则，在同一次提交中更新） |
+| `ai-dev-marketplace` 中 `delegate-work` 技能源文件 | 模型表改为“选档位”，删除“省略即继承”的错误说法；改源后走同步安装 |
 
 ## 12. 测试与验收
 
@@ -402,5 +402,5 @@ Dashboard 测试：
 
 ## 15. 参考
 
-- Pi 文档：`/home/tsien/local-pi/lib/node_modules/@earendil-works/pi-coding-agent/docs/settings.md`（Retry 节）、`docs/rpc.md`（`set_model`、`set_auto_retry`、`auto_retry_start/end`）、`docs/extensions.md`（`tool_call` 拦截）。
+- Pi 文档：`/home/user/local-pi/lib/node_modules/@earendil-works/pi-coding-agent/docs/settings.md`（Retry 节）、`docs/rpc.md`（`set_model`、`set_auto_retry`、`auto_retry_start/end`）、`docs/extensions.md`（`tool_call` 拦截）。
 - 公开实践：Anthropic《Building effective agents》《How we built our multi-agent research system》；OpenAI Agents SDK 多智能体编排与安全检查文档；Claude Code 子代理文档；LangGraph 检查点文档。链接与要点见上游调研报告附录 A。

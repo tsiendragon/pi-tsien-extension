@@ -90,7 +90,7 @@ test("extension lifecycle writes explicit memory and injects only temporary cont
   await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
 });
 
-test("agent-settled candidate review prompts in UI and activates accepted candidates", async () => {
+test("agent-settled queues model-reviewed candidates for human acceptance", async () => {
   const candidateReviewer = {
     async review() { return { content: "Use Node version 22 for this repository", kind: "experience" }; },
     async dispose() {},
@@ -105,13 +105,176 @@ test("agent-settled candidate review prompts in UI and activates accepted candid
   await waitFor(() => harness.selections.length === 1 && /已接受候选记忆/.test(harness.notifications.at(-1)?.message ?? ""));
 
   assert.equal(harness.selections.length, 1);
-  assert.deepEqual(harness.selections[0].options, ["Accept", "Reject", "Later"]);
-  assert.equal(harness.selections[0].optionsConfig.timeout, 15_000);
   assert.match(harness.notifications.at(-1).message, /已接受候选记忆/);
 
   const search = harness.tools.get("memory_search");
   const result = await search.execute("call-search", { query: "node version 22" }, undefined, undefined, harness.ctx);
   assert.match(result.content[0].text, /active/);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("a failed then recovered tool produces a reviewable Chinese experience", async () => {
+  const candidateReviewer = {
+    async review(turn) {
+      assert.deepEqual(turn.failedToolNames, ["shell"]);
+      assert.deepEqual(turn.recoveredToolNames, ["shell"]);
+      return { content: "构建命令失败后应修正配置并重新运行验证", kind: "experience" };
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: ["Accept"], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "构建失败了，帮我修好", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "构建失败了，帮我修好", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-fail", input: {}, content: [], isError: true }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-success", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "已修正配置，重新运行同一命令成功。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await waitFor(() => /已接受候选记忆/.test(harness.notifications.at(-1)?.message ?? ""));
+  assert.equal(harness.selections.length, 1);
+  const result = await harness.tools.get("memory_search").execute("call-search", { query: "构建命令" }, undefined, undefined, harness.ctx);
+  assert.match(result.content[0].text, /active/);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("an unrecovered failure does not become a success experience", async () => {
+  let reviewed = false;
+  const candidateReviewer = {
+    async review() {
+      reviewed = true;
+      return { content: "未恢复专用经验标记不应出现", kind: "experience" };
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: [], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "构建还是失败", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "构建还是失败", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-fail", input: {}, content: [], isError: true }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "read", toolCallId: "call-read", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "还没有修好，需要继续排查。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await waitFor(() => reviewed);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const result = await harness.tools.get("memory_search").execute("call-search", { query: "未恢复专用经验标记" }, undefined, undefined, harness.ctx);
+  assert.equal(result.details.count, 0);
+  assert.equal(harness.selections.length, 0);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("a new user input clears the previous turn failure evidence", async () => {
+  let secondTurn;
+  const candidateReviewer = {
+    async review(turn) {
+      secondTurn = turn;
+      return undefined;
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: [], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "第一次构建失败", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "第一次构建失败", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-old-fail", input: {}, content: [], isError: true }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "换一个任务", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "换一个任务", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-new-success", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "新的任务已完成。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await waitFor(() => secondTurn !== undefined);
+  assert.deepEqual(secondTurn.failedToolNames, []);
+  assert.deepEqual(secondTurn.recoveredToolNames, []);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("memory tools do not count as evidence for new memories", async () => {
+  let reviewed = false;
+  let seenTools;
+  const candidateReviewer = {
+    async review(turn) {
+      reviewed = true;
+      seenTools = turn.verifiedToolNames;
+      return { content: "旧记忆不能证明这条新记忆", kind: "experience" };
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: [], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "搜索一下已有记忆", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "搜索一下已有记忆", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "memory_search", toolCallId: "call-memory-search", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "这是搜索结果。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(reviewed, false, `reviewer saw tools: ${JSON.stringify(seenTools)}`);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("a delayed review cannot write into a newer turn", async () => {
+  let releaseReview;
+  let reviewStarted;
+  const started = new Promise((resolve) => { reviewStarted = resolve; });
+  const candidateReviewer = {
+    review() {
+      reviewStarted();
+      return new Promise((resolve) => { releaseReview = () => resolve({ content: "过期审核不应写入新轮次", kind: "experience" }); });
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: [], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "第一轮任务", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "第一轮任务", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-old", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "第一轮已完成。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await started;
+  harness.handlers.get("input")({ type: "input", text: "用户已经开始第二轮", source: "interactive" }, harness.ctx);
+  releaseReview();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const result = await harness.tools.get("memory_search").execute("call-search", { query: "过期审核不应写入新轮次" }, undefined, undefined, harness.ctx);
+  assert.equal(result.content[0].text.includes("过期审核不应写入新轮次"), false);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("a simple explicit user preference is accepted automatically", async () => {
+  const candidateReviewer = {
+    async review() {
+      return { content: "回答时使用简体中文", kind: "preference", basis: "user_explicit", evidence: "使用简体中文" };
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: [], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "回答时使用简体中文", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "回答时使用简体中文", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-shell", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "已确认。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await waitFor(() => /已自动记住/.test(harness.notifications.at(-1)?.message ?? ""));
+  assert.equal(harness.selections.length, 0);
+  const result = await harness.tools.get("memory_search").execute("call-search", { query: "简体中文" }, undefined, undefined, harness.ctx);
+  assert.match(result.content[0].text, /active/);
+  await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
+});
+
+test("a forged user quote cannot take the automatic path", async () => {
+  const candidateReviewer = {
+    async review() {
+      return { content: "伪造原话的记忆不应自动生效", kind: "preference", basis: "user_explicit", evidence: "用户没有说过这句话" };
+    },
+    async dispose() {},
+  };
+  const harness = makeHarness({ hasUI: true, choices: ["Later"], candidateReviewer });
+  await harness.handlers.get("session_start")({ type: "session_start" }, harness.ctx);
+  harness.handlers.get("input")({ type: "input", text: "随便看看这个项目", source: "interactive" }, harness.ctx);
+  await harness.handlers.get("before_agent_start")({ prompt: "随便看看这个项目", systemPrompt: "base" }, harness.ctx);
+  harness.handlers.get("tool_result")({ type: "tool_result", toolName: "shell", toolCallId: "call-shell", input: {}, content: [], isError: false }, harness.ctx);
+  harness.handlers.get("agent_end")({ messages: [{ role: "assistant", content: "已查看。" }] }, harness.ctx);
+  await harness.handlers.get("agent_settled")({ type: "agent_settled" }, harness.ctx);
+  await waitFor(() => harness.selections.length === 1);
+  const result = await harness.tools.get("memory_search").execute("call-search", { query: "伪造原话的记忆" }, undefined, undefined, harness.ctx);
+  assert.equal(result.content[0].text.includes("伪造原话的记忆不应自动生效"), false);
   await harness.handlers.get("session_shutdown")({ type: "session_shutdown" }, harness.ctx);
 });
 

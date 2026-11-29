@@ -55,7 +55,7 @@
 ## 验收
 
 ```bash
-cd /home/tsien/pi-stack/pi-tsien-extension
+cd /home/user/pi-stack/pi-tsien-extension
 npx tsc --noEmit                                                       # ✓ 通过
 env -u PI_SUBAGENT_WORKBENCH_CHILD -u PI_TRACE_CONTEXT -u PI_SESSION_ID \
   npx vitest run --config vitest.integrated.config.ts \

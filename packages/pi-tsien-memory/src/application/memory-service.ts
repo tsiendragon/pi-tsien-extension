@@ -14,6 +14,7 @@ import type {
 import type { CaptureStrategy, MemoryRepository, ScopeResolver, SearchBackend, SecretFilter, SettledTurn } from "../ports/memory.ts";
 import { memoryId, sha256 } from "../shared/hash.ts";
 import { estimateTokens, fitRecallItems, rankRecall } from "./ranking.ts";
+import { verifyUserExplicitReview } from "./review-evidence.ts";
 
 export interface RememberOptions {
   profileId: string;
@@ -94,7 +95,9 @@ export class MemoryService {
     }
 
     const status: MemoryStatus = options.explicit ? "active" : "candidate";
-    const confidence = options.explicit ? 0.98 : 0.68;
+    // Evidence-backed captures must clear the default auto-triage threshold (0.70).
+    // Unverified inference deliberately stays at 0.68 and needs human review.
+    const confidence = options.explicit ? 0.98 : options.sourceVerified ? 0.8 : 0.68;
     const memory = await this.create(normalized, options.kind ?? extracted.kind, options, key, claim, confidence, source, status);
     await this.searchBackend.synchronize(memory.id);
     const receiptId = await this.createUndoReceipt("create", memory.id);
@@ -263,10 +266,10 @@ export class MemoryService {
     const candidate = await this.resolveUniqueTarget(target, options.profileId, options.scopes, ["candidate"], "Candidate was not found");
     if (candidate.claimKey) {
       const conflicts = await this.repository.findByClaim(options.profileId, candidate.scope, candidate.claimKey, ["active"]);
-      for (const conflict of conflicts) {
-        if (conflict.id === candidate.id) continue;
-        await this.repository.transition(conflict.id, "superseded", "system", "auto_accepted_replacement");
-        await this.repository.relate(candidate.id, conflict.id, "supersedes");
+      // Automatic acceptance must never replace another active memory: the undo receipt only tracks
+      // the candidate itself and could not restore all replaced memories. Leave conflicts to a human.
+      if (conflicts.some((conflict) => conflict.id !== candidate.id)) {
+        throw new MemoryConfirmationRequiredError("Automatic acceptance stopped because another active memory has the same claim");
       }
     }
     const accepted = await this.repository.transition(candidate.id, "active", "system", options.reasonCode);
@@ -330,19 +333,24 @@ export class MemoryService {
     return created;
   }
 
-  async captureReviewedCandidate(turn: SettledTurn, reviewed: { content: string; kind: MemoryAggregate["kind"]; evidenceToolNames?: string[] }): Promise<MemoryAggregate> {
-    // The reviewer only runs when a tool result verified the turn, so the source
-    // authority stays honest: verified_tool when tools succeeded, inference otherwise.
-    const evidence = reviewed.evidenceToolNames?.filter((name) => name.trim().length > 0) ?? [];
+  async captureReviewedCandidate(turn: SettledTurn, reviewed: {
+    content: string;
+    kind: MemoryAggregate["kind"];
+    basis?: "user_explicit" | "tool_inference" | "recovery_inference";
+    evidence?: string;
+  }): Promise<MemoryAggregate> {
+    // Only a low-risk preference/decision backed by an exact user quote may take the automatic path.
+    // Tool-derived facts and failure lessons remain inference until a human confirms them.
+    const evidence = verifyUserExplicitReview({ userText: turn.userText, scopeType: turn.scope.type, reviewed });
     const result = await this.remember(reviewed.content, {
       profileId: turn.profileId,
       scope: turn.scope,
       explicit: false,
       explicitGlobal: false,
-      sourceType: evidence.length > 0 ? "tool_result" : "assistant_summary",
-      authority: evidence.length > 0 ? "verified_tool" : "agent_inference",
-      sourceVerified: evidence.length > 0,
-      sourceUri: evidence.length > 0 ? `tool:${evidence.join(",")}` : `session:${turn.sessionId}`,
+      sourceType: evidence.verified ? "user_message" : "assistant_summary",
+      authority: evidence.verified ? "user_explicit" : "agent_inference",
+      sourceVerified: evidence.verified,
+      sourceUri: `session:${turn.sessionId}`,
       sourceEntryId: turn.userEntryId,
       createdBy: "review",
       kind: reviewed.kind,

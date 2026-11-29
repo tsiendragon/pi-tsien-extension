@@ -209,7 +209,7 @@ deepseek 上等 3 小时（> 10×TTL）→ 不如直接接受一次全价重建�
 加到 `~/.pi/agent/settings.json` 的 `extensions` 数组：
 
 ```json
-"/home/tsien/pi-stack/pi-tsien-extension/packages/pi-tsien-heartbeat/src/index.ts"
+"/home/user/pi-stack/pi-tsien-extension/packages/pi-tsien-heartbeat/src/index.ts"
 ```
 
 **建议放在数组最后一项。** `context` 事件的 handler 按注册顺序执行，排最后才能看到前面

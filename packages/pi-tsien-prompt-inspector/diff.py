@@ -21,7 +21,7 @@ import glob
 STORE = os.path.expanduser("~/.pi/agent/prompt-inspector/history")
 TRACE_CANDIDATES = [
     os.environ.get("PI_TRACE_DIR", ""),
-    "/run/media/tsien/Back/pi-traces",
+    "/run/media/user/DISK/pi-traces",
     os.path.expanduser("~/.pi/agent/pi-traces"),
 ]
 
