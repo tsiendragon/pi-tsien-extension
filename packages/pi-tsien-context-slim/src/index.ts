@@ -13,7 +13,8 @@ import { join, resolve } from "node:path";
  *
  * 两个钩子共用同一份摘要：
  *   - tool_result：处理新产生的输出；
- *   - context：处理历史消息（重启恢复的旧会话也能压缩），并剥离历史思考。
+ *   - context：处理历史消息（重启恢复的旧会话也能压缩），并剥离较早历史的思考
+ *     （最近 PI_SLIM_KEEP_REASONING_TURNS 轮 assistant 的 thinking/reasoning 保留）。
  *
  * 缓存友好的关键：摘要按内容 hash 缓存在 <hash>.summary.txt。
  * 同一内容永远复用第一次生成的摘要，绝不每轮重新总结——否则前缀缓存会失效。
@@ -22,7 +23,8 @@ import { join, resolve } from "node:path";
  * 环境变量：
  *   PI_SLIM_TOOL_OUTPUT=0      关闭外包（全部）
  *   PI_SLIM_HISTORY=0          只关闭对历史消息的外包
- *   PI_SLIM_STRIP_REASONING=0  关闭历史思考剥离
+ *   PI_SLIM_STRIP_REASONING=0  关闭思考剥离（全局，所有轮次都保留）
+ *   PI_SLIM_KEEP_REASONING_TURNS=1  保留最近 N 轮 assistant 思考；0=全部剥离（旧行为）
  *   PI_SLIM_LLM_SUMMARY=0      关闭小模型摘要（只用程序截取）
  *   PI_SLIM_THRESHOLD=3000     外包阈值（字符）
  *   PI_SLIM_SUMMARY_MODEL      默认 deepseek-v4.1-flash
@@ -32,12 +34,71 @@ import { join, resolve } from "node:path";
  */
 
 const DEFAULT_THRESHOLD = 3000;
+const DEFAULT_KEEP_REASONING_TURNS = 1;
 const DEFAULT_EXCLUDE = new Set(["read", "edit", "write", "rtk_configure", "compact_context"]);
 const MARK = "[输出已外包]";
 
 function numEnv(name: string, fallback: number): number {
 	const v = Number(process.env[name]);
 	return Number.isFinite(v) && v >= 0 ? v : fallback; // 允许 0：POLL_INTERVAL=0 关节流、THRESHOLD=0 全外包
+}
+
+/**
+ * 哪些下标的消息要保留 thinking/reasoning。
+ *
+ * 以 role === "user" 分轮（首个 user 之前若有 assistant，并入第 0 轮），
+ * 只保留最近 keepTurns 个「真正产生过 assistant 消息」的轮次里的全部 assistant。
+ *   - keepTurns <= 0 或非有限数：空集（全部剥离，旧行为）；
+ *   - 尾部空轮不计入 N：尾部不含 assistant 的轮次（典型：刚发出的 user 还没回复）
+ *     先被丢弃，再取最近 keepTurns 轮，因此上一轮跑过的 thinking 仍然保留；
+ *   - 丢弃尾部空轮后一轮不剩（例如全程只有 user 消息）：空集；
+ *   - 一条 user 都没有：没有轮次边界，全部 assistant 都保留；
+ *   - 丢弃后轮数不足 keepTurns：没有更早的可剥边界，剩下的轮全部保留。
+ * 一轮里可能有多条 assistant（工具调用循环），它们全部保留。
+ */
+export function reasoningKeepIndexes(
+	messages: ReadonlyArray<{ role?: unknown }>,
+	keepTurns: number,
+): Set<number> {
+	const keep = new Set<number>();
+	if (!Number.isFinite(keepTurns) || keepTurns <= 0) return keep;
+
+	const userIndexes: number[] = [];
+	for (let i = 0; i < messages.length; i++) {
+		if (messages[i]?.role === "user") userIndexes.push(i);
+	}
+	// 没有 user：没有轮次边界，全部 assistant 都算「最近一轮」。
+	if (userIndexes.length === 0) {
+		for (let i = 0; i < messages.length; i++) {
+			if (messages[i]?.role === "assistant") keep.add(i);
+		}
+		return keep;
+	}
+
+	// 轮次起点；首个 user 之前的消息并入第 0 轮，避免开头的 assistant 被当空轮丢掉。
+	const starts = userIndexes[0]! > 0 ? [0, ...userIndexes] : userIndexes;
+	const turns = starts.map((from, i) => ({
+		from,
+		to: (i + 1 < starts.length ? starts[i + 1]! : messages.length) - 1,
+	}));
+	const hasAssistant = (from: number, to: number): boolean => {
+		for (let i = from; i <= to; i++) if (messages[i]?.role === "assistant") return true;
+		return false;
+	};
+
+	// 尾部空轮不计入 N：当轮还没产出 assistant（如刚发出的 user）时，先丢掉它。
+	let last = turns.length - 1;
+	while (last >= 0 && !hasAssistant(turns[last]!.from, turns[last]!.to)) last--;
+	if (last < 0) return keep;
+
+	const limit = Math.floor(keepTurns);
+	for (let t = Math.max(0, last - limit + 1); t <= last; t++) {
+		const turn = turns[t]!;
+		for (let i = turn.from; i <= turn.to; i++) {
+			if (messages[i]?.role === "assistant") keep.add(i);
+		}
+	}
+	return keep;
 }
 
 function agentDir(): string {
@@ -178,6 +239,7 @@ export default function contextSlimExtension(pi: ExtensionAPI): void {
 	const toolOutputEnabled = process.env.PI_SLIM_TOOL_OUTPUT !== "0";
 	const historyEnabled = process.env.PI_SLIM_HISTORY !== "0";
 	const stripReasoning = process.env.PI_SLIM_STRIP_REASONING !== "0";
+	const keepReasoningTurns = numEnv("PI_SLIM_KEEP_REASONING_TURNS", DEFAULT_KEEP_REASONING_TURNS);
 	const llmEnabled = process.env.PI_SLIM_LLM_SUMMARY !== "0";
 	const exclude = new Set(DEFAULT_EXCLUDE);
 	for (const t of (process.env.PI_SLIM_EXCLUDE || "").split(",")) if (t.trim()) exclude.add(t.trim());
@@ -316,8 +378,14 @@ export default function contextSlimExtension(pi: ExtensionAPI): void {
 	pi.on("context", async (event, ctx) => {
 		const dir = outDir(ctx.sessionManager.getSessionId());
 		const isAnthropic = ctx.model?.provider === "anthropic";
+		const reasoningKeep = stripReasoning && !isAnthropic
+			? reasoningKeepIndexes(event.messages, keepReasoningTurns)
+			: new Set<number>();
 
-		const slimOne = async (m: (typeof event.messages)[number]): Promise<(typeof event.messages)[number]> => {
+		const slimOne = async (
+			m: (typeof event.messages)[number],
+			index: number,
+		): Promise<(typeof event.messages)[number]> => {
 			const rec = m as unknown as Record<string, unknown>;
 			const copy: Record<string, unknown> = { ...rec };
 			let touched = false;
@@ -344,8 +412,8 @@ export default function contextSlimExtension(pi: ExtensionAPI): void {
 				}
 			}
 
-			// --- 历史思考剥离 ---
-			if (stripReasoning && !isAnthropic && rec.role === "assistant") {
+			// --- 思考剥离：只剥较早历史的，最近 N 轮保留（see reasoningKeepIndexes） ---
+			if (stripReasoning && !isAnthropic && rec.role === "assistant" && !reasoningKeep.has(index)) {
 				for (const key of ["reasoning_content", "reasoning"]) {
 					if (typeof copy[key] === "string" && (copy[key] as string).length > 0) {
 						delete copy[key];
@@ -373,7 +441,7 @@ export default function contextSlimExtension(pi: ExtensionAPI): void {
 		const workers = Array.from({ length: Math.min(4, queue.length) }, async () => {
 			while (cursor < queue.length) {
 				const [index, message] = queue[cursor++];
-				messages[index] = await slimOne(message);
+				messages[index] = await slimOne(message, index);
 			}
 		});
 		await Promise.all(workers);
